@@ -204,11 +204,22 @@ def check_https_redirect(hostname: str, port: int | None = None, max_hops: int =
                 break
 
             if status_code in REDIRECT_STATUS_CODES and location:
-                next_url = urljoin(current_url, location.strip())
+                try:
+                    next_url = urljoin(current_url, location.strip())
+                    parsed_next = urlsplit(next_url)
+                    next_host = parsed_next.hostname.lower() if parsed_next.hostname else None
+                except ValueError:
+                    hops.append({
+                        "url": safe_current_url,
+                        "status_code": status_code,
+                        "location": None,
+                        "different_host": False,
+                    })
+                    stopped_reason = "invalid_location"
+                    break
+
                 safe_next_url = sanitize_url_for_log(next_url)
-                parsed_next = urlsplit(next_url)
                 next_scheme = parsed_next.scheme.lower()
-                next_host = parsed_next.hostname.lower() if parsed_next.hostname else None
 
                 is_different_host = (
                     next_scheme in {"http", "https"}

@@ -588,3 +588,36 @@ def test_redirect_http_to_https_then_exceeds_10_hops():
     assert result["downgraded_to_http"] is False
     assert result["stopped_reason"] == "max_hops_exceeded"
     assert len(result["hops"]) == 11
+
+
+def test_redirect_invalid_location_stops_safely():
+    http_routes = {
+        "http://example.com": _FakeStreamResponse(301, "https://[broken"),
+    }
+    with patch.object(ssl_checker.httpx, "Client", _make_fake_httpx_client(http_routes)):
+        result = ssl_checker.check_https_redirect("example.com")
+
+    assert result["redirects_to_https"] is False
+    assert result["stopped_reason"] == "invalid_location"
+    assert result["final_url"] == "http://example.com"
+    assert result["status_code"] == 301
+    assert result["hops"] == [
+        {
+            "url": "http://example.com",
+            "status_code": 301,
+            "location": None,
+            "different_host": False,
+        }
+    ]
+
+    https_routes = {
+        "http://example.com": _FakeStreamResponse(301, "https://example.com/"),
+        "https://example.com/": _FakeStreamResponse(302, "https://[broken"),
+    }
+    with patch.object(ssl_checker.httpx, "Client", _make_fake_httpx_client(https_routes)):
+        https_result = ssl_checker.check_https_redirect("example.com")
+
+    assert https_result["redirects_to_https"] is True
+    assert https_result["stopped_reason"] == "invalid_location"
+    assert https_result["final_url"] == "https://example.com/"
+    assert https_result["status_code"] == 302
