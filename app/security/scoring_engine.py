@@ -97,22 +97,25 @@ def calculate_security_score(scan_result: dict):
     for header, points in header_weights.items():
 
         header_info = headers.get(header, {})
+        header_status = header_info.get("status")
+        check_name = header_info.get("name", header)
 
-        if header_info.get("present"):
+        if header_status == "pass":
             score += points
-
             checks.append({
-                "check": header_info.get(
-                    "name",
-                    header
-                ),
+                "check": check_name,
                 "status": "passed",
                 "points": points
             })
-
+        elif header_status == "weak":
+            checks.append({
+                "check": check_name,
+                "status": "warning",
+                "points": 0
+            })
         else:
             checks.append({
-                "check": header,
+                "check": check_name,
                 "status": "failed",
                 "points": 0
             })
