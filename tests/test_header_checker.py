@@ -277,9 +277,12 @@ def test_csp_report_only_does_not_count():
         (["default-src *", "img-src 'self'"], "weak"),
         # No applicable restriction
         (["img-src 'self'"], "weak"),
-        # Broad / scheme sources
+        # Broad / scheme / wildcard-host sources
         (["default-src *"], "weak"),
         (["script-src https://*"], "weak"),
+        (["script-src https://*:*"], "weak"),
+        (["script-src http://*:8080"], "weak"),
+        (["script-src *:*"], "weak"),
         (["script-src http:"], "weak"),
         (["script-src https:"], "weak"),
         (["script-src data:"], "weak"),
@@ -345,8 +348,15 @@ def test_hsts_rules(hsts_values, expected_status):
         ([("Content-Security-Policy", "frame-ancestors 'none'")], False, "pass"),
         ([("Content-Security-Policy", "frame-ancestors 'self'")], False, "pass"),
         ([("Content-Security-Policy", "frame-ancestors https://parent.example.com")], False, "pass"),
-        # Weak frame-ancestors beats XFO: DENY
+        # Empty frame-ancestors list means 'none'
+        ([("Content-Security-Policy", "frame-ancestors;")], False, "pass"),
+        # Multiple policies: pass if at least one frame-ancestors is restrictive
+        ([("Content-Security-Policy", "frame-ancestors *, frame-ancestors 'none'")], False, "pass"),
+        ([("Content-Security-Policy", "frame-ancestors https://*:*"), ("Content-Security-Policy", "frame-ancestors 'self'")], False, "pass"),
+        ([("Content-Security-Policy", "frame-ancestors *, frame-ancestors https://*:*")], False, "weak"),
+        # Weak frame-ancestors (including wildcard host with scheme/port) beats XFO: DENY
         ([("Content-Security-Policy", "frame-ancestors *"), ("X-Frame-Options", "DENY")], True, "weak"),
+        ([("Content-Security-Policy", "frame-ancestors https://*:*"), ("X-Frame-Options", "DENY")], True, "weak"),
         ([("Content-Security-Policy", "frame-ancestors http:"), ("X-Frame-Options", "DENY")], True, "weak"),
         ([("Content-Security-Policy", "frame-ancestors https:"), ("X-Frame-Options", "DENY")], True, "weak"),
         # frame-ancestors does NOT fall back to default-src
@@ -426,9 +436,17 @@ def test_referrer_policy_rules(values, expected_status):
     [
         (["camera=(), microphone=(self), geolocation=()"], "pass"),
         (['camera=("https://example.com" "https://other.com"), usb=*'], "pass"),
+        # Valid parameters after value
+        (["camera=();report-to=default, geolocation=(self);report-to=\"rp\""], "pass"),
+        (["camera=(self *);report-to=default"], "weak"),
+        (["camera=();"], "weak"),
         # Later repeat wins
         (["camera=*, camera=()"], "pass"),
         (["camera=(), camera=*"], "weak"),
+        # Any '*' in sensitive feature value is weak
+        (["camera=(*)"], "weak"),
+        (["microphone=(self *)"], "weak"),
+        (["geolocation=(self \"https://*.example.com\")"], "weak"),
         (["microphone=*"], "weak"),
         (["geolocation=*"], "weak"),
         # Empty / unparseable / legacy Feature-Policy

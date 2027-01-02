@@ -18,8 +18,11 @@ MAX_REDIRECT_HOPS = 10
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 HSTS_MIN_MAX_AGE = 15552000
 
-WEAK_SCRIPT_SOURCES = {"*", "https://*", "http://*", "http:", "https:", "data:"}
-WEAK_FRAME_ANCESTOR_SOURCES = {"*", "https://*", "http://*", "http:", "https:", "data:"}
+SCHEME_ONLY_SOURCES = {"http:", "https:", "data:"}
+WILDCARD_HOST_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://|//)?\*(?::(?:\*|[0-9]+))?(?:/.*)?$",
+    re.IGNORECASE,
+)
 PASS_REFERRER_TOKENS = {
     "no-referrer",
     "same-origin",
@@ -34,6 +37,15 @@ WEAK_REFERRER_TOKENS = {
 }
 SENSITIVE_PERMISSIONS_FEATURES = ("camera", "microphone", "geolocation")
 PERMISSIONS_ENTRY_RE = re.compile(r"^([a-z][a-z0-9-]*)=(\([^)]*\)|\*)$", re.IGNORECASE)
+PERMISSIONS_PARAM_RE = re.compile(
+    r"^[a-z*][a-z0-9_.*-]*(?:=(?:[a-zA-Z0-9_./:+*-]+|\"[^\"]*\"))?$",
+    re.IGNORECASE,
+)
+
+
+def _is_broad_csp_source(token: str) -> bool:
+    """Return True for scheme-only sources or wildcard hosts (any scheme/port)."""
+    return token in SCHEME_ONLY_SOURCES or bool(WILDCARD_HOST_RE.match(token))
 
 SECURITY_HEADERS = {
     "content-security-policy": {
@@ -165,7 +177,7 @@ def _check_script_directive(tokens: list[str] | None, label: str) -> str | None:
         return None
 
     for token in tokens:
-        if token in WEAK_SCRIPT_SOURCES:
+        if _is_broad_csp_source(token):
             return f"{label} allows overly broad source '{token}'."
 
     if "'unsafe-inline'" in tokens and not _has_nonce_or_hash(tokens):
@@ -366,25 +378,28 @@ def _evaluate_x_frame_options(
         if "frame-ancestors" in policy
     ]
     if frame_ancestors_list:
-        for tokens in frame_ancestors_list:
-            if not tokens or any(t in WEAK_FRAME_ANCESTOR_SOURCES for t in tokens):
-                return _header_entry(
-                    "x-frame-options",
-                    present=has_xfo,
-                    value=xfo_joined,
-                    status="weak",
-                    reason="CSP frame-ancestors is too permissive (takes precedence over X-Frame-Options).",
-                )
-        if has_xfo:
-            reason = "CSP frame-ancestors restricts framing (takes precedence over X-Frame-Options)."
-        else:
-            reason = "X-Frame-Options is absent, but CSP frame-ancestors restricts framing."
+        any_restrictive = any(
+            not any(_is_broad_csp_source(t) for t in tokens)
+            for tokens in frame_ancestors_list
+        )
+        if any_restrictive:
+            if has_xfo:
+                reason = "CSP frame-ancestors restricts framing (takes precedence over X-Frame-Options)."
+            else:
+                reason = "X-Frame-Options is absent, but CSP frame-ancestors restricts framing."
+            return _header_entry(
+                "x-frame-options",
+                present=has_xfo,
+                value=xfo_joined,
+                status="pass",
+                reason=reason,
+            )
         return _header_entry(
             "x-frame-options",
             present=has_xfo,
             value=xfo_joined,
-            status="pass",
-            reason=reason,
+            status="weak",
+            reason="CSP frame-ancestors is too permissive (takes precedence over X-Frame-Options).",
         )
 
     if not has_xfo:
@@ -495,8 +510,8 @@ def _evaluate_referrer_policy(rp_values: list[str]) -> dict:
     )
 
 
-def _split_permissions_entries(raw: str) -> list[str] | None:
-    entries = []
+def _split_outside_quotes_and_parens(raw: str, sep: str) -> list[str] | None:
+    parts = []
     current = []
     depth = 0
     in_quotes = False
@@ -510,15 +525,15 @@ def _split_permissions_entries(raw: str) -> list[str] | None:
                 depth -= 1
                 if depth < 0:
                     return None
-            elif ch == "," and depth == 0:
-                entries.append("".join(current).strip())
+            elif ch == sep and depth == 0:
+                parts.append("".join(current).strip())
                 current = []
                 continue
         current.append(ch)
     if in_quotes or depth != 0:
         return None
-    entries.append("".join(current).strip())
-    return entries
+    parts.append("".join(current).strip())
+    return parts
 
 
 def _evaluate_permissions_policy(pp_values: list[str]) -> dict:
@@ -532,7 +547,7 @@ def _evaluate_permissions_policy(pp_values: list[str]) -> dict:
         )
 
     joined = ", ".join(pp_values)
-    entries = _split_permissions_entries(joined)
+    entries = _split_outside_quotes_and_parens(joined, ",")
     if not entries:
         return _header_entry(
             "permissions-policy",
@@ -552,7 +567,16 @@ def _evaluate_permissions_policy(pp_values: list[str]) -> dict:
                 status="weak",
                 reason="Permissions-Policy contains an empty or invalid entry.",
             )
-        match = PERMISSIONS_ENTRY_RE.match(entry)
+        segments = _split_outside_quotes_and_parens(entry, ";")
+        if not segments or not segments[0]:
+            return _header_entry(
+                "permissions-policy",
+                present=True,
+                value=joined,
+                status="weak",
+                reason="Permissions-Policy syntax is invalid.",
+            )
+        match = PERMISSIONS_ENTRY_RE.match(segments[0])
         if not match:
             return _header_entry(
                 "permissions-policy",
@@ -561,12 +585,21 @@ def _evaluate_permissions_policy(pp_values: list[str]) -> dict:
                 status="weak",
                 reason="Permissions-Policy syntax is invalid.",
             )
+        for param in segments[1:]:
+            if not param or not PERMISSIONS_PARAM_RE.match(param):
+                return _header_entry(
+                    "permissions-policy",
+                    present=True,
+                    value=joined,
+                    status="weak",
+                    reason="Permissions-Policy contains an invalid parameter.",
+                )
         feature_values[match.group(1).lower()] = match.group(2)
 
     open_sensitive = [
         feature
         for feature in SENSITIVE_PERMISSIONS_FEATURES
-        if feature_values.get(feature) == "*"
+        if "*" in feature_values.get(feature, "")
     ]
     if open_sensitive:
         return _header_entry(
